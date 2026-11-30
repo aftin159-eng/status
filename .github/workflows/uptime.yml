@@ -1,0 +1,78 @@
+# Beacon: checks the portal every hour and publishes the public status page.
+# This repo is PUBLIC, so GitHub Pages is free and schools can see the page even
+# when the portal is down. The portal address is the repository variable LIVE_URL
+# (Settings > Secrets and variables > Actions > Variables), with a fallback below.
+# A failed run (two failed checks a minute apart) makes GitHub email the owner.
+# Turn on Pages once: Settings > Pages > Source = "GitHub Actions".
+name: uptime
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      pages: ${{ steps.upload.outcome }}
+    steps:
+      - name: Check /healthz twice before calling it down
+        id: check
+        env:
+          LIVE_URL: ${{ vars.LIVE_URL || 'https://portal-z4pa.onrender.com' }}
+        run: |
+          for attempt in 1 2; do
+            if curl -fsS --max-time 45 "${LIVE_URL%/}/healthz" | grep -q '"ok":true'; then echo "Up"; echo "result=up" >> "$GITHUB_OUTPUT"; exit 0; fi
+            echo "Check $attempt failed"; [ "$attempt" = 1 ] && sleep 60
+          done
+          echo "Down: two failed checks"; echo "result=down" >> "$GITHUB_OUTPUT"
+      - name: Find the status page
+        id: pages
+        continue-on-error: true
+        uses: actions/configure-pages@v5
+      - uses: actions/checkout@v4
+        id: checkout
+        if: steps.pages.outcome == 'success'
+        continue-on-error: true
+      - name: Build the status page
+        id: build
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        env:
+          BASE: ${{ steps.pages.outputs.base_url }}
+          RESULT: ${{ steps.check.outputs.result }}
+        run: |
+          code=$(curl -sS --max-time 20 -o prev.json -w '%{http_code}' "$BASE/status.json" || true)
+          if [ "$code" = 404 ]; then echo '[]' > prev.json; elif [ "$code" != 200 ]; then echo "Could not read history ($code)"; exit 1; fi
+          node scripts/status-page.js prev.json "$RESULT" _site
+      - uses: actions/upload-pages-artifact@v3
+        id: upload
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        with:
+          path: _site
+      - name: Fail the run when the portal is down, so GitHub emails the owner
+        if: steps.check.outputs.result == 'down'
+        run: exit 1
+  publish:
+    name: status page (not an outage)
+    needs: check
+    if: always() && needs.check.outputs.pages == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/deploy-pages@v4
+        continue-on-error: true
